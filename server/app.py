@@ -4,11 +4,14 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +37,65 @@ ADMIN_TOKEN = os.environ.get("AETHERION_ADMIN_TOKEN", "")
 OFFLINE_SIGNING_KEY_PATH = Path(os.environ.get("AETHERION_OFFLINE_SIGNING_KEY", "/data/offline-signing-ed25519.pem"))
 password_hasher = PasswordHasher(time_cost=2, memory_cost=19_456, parallelism=1, hash_len=32, salt_len=16)
 dummy_password_hash = password_hasher.hash(secrets.token_urlsafe(32))
+
+# Per-process limits: the container runs a single uvicorn worker behind Caddy.
+ATTEMPT_WINDOW_SECONDS = 15 * 60
+MAX_FAILURES_PER_ACCOUNT_CLIENT = 5
+MAX_ATTEMPTS_PER_CLIENT = 30
+MAX_TRACKED_KEYS = 10_000
+
+
+class AttemptLimiter:
+    """Bounded sliding-window counter kept in memory; it resets when the service restarts."""
+
+    def __init__(self, limit: int, window: int = ATTEMPT_WINDOW_SECONDS, capacity: int = MAX_TRACKED_KEYS) -> None:
+        self.limit, self.window, self.capacity = limit, window, capacity
+        self.entries: dict[str, list[float]] = {}
+        self.lock = threading.Lock()
+
+    def consume(self, key: str) -> None:
+        """Reserve one attempt, or raise 429 when the window is full."""
+        now = time.monotonic()
+        with self.lock:
+            recent = [stamp for stamp in self.entries.pop(key, []) if stamp > now - self.window]
+            if len(recent) >= self.limit:
+                self.entries[key] = recent
+                retry = max(1, int(recent[0] + self.window - now) + 1)
+                raise HTTPException(status_code=429, detail="Too many attempts; try again later",
+                                    headers={"Retry-After": str(retry)})
+            # Dicts keep insertion order, so the first key is the least recently used.
+            while len(self.entries) >= self.capacity:
+                self.entries.pop(next(iter(self.entries)))
+            self.entries[key] = [*recent, now]
+
+    def clear(self, key: str) -> None:
+        with self.lock:
+            self.entries.pop(key, None)
+
+
+account_limiter = AttemptLimiter(MAX_FAILURES_PER_ACCOUNT_CLIENT)
+client_limiter = AttemptLimiter(MAX_ATTEMPTS_PER_CLIENT)
+
+
+def client_address(request: Request | None) -> str:
+    host = request.client.host if request and request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    # One IPv6 customer normally controls a whole /64.
+    return str(ipaddress.ip_network((address, 64), strict=False)) if address.version == 6 else str(address)
+
+
+def limit_credentials(request: Request, username_norm: str) -> str:
+    """Count the attempt before hashing so parallel guesses cannot exceed the limit."""
+    client = client_address(request)
+    client_limiter.consume(client)
+    # Scoped to the client as well: a stranger must not be able to lock out an account.
+    key = f"{client}|{username_norm}"
+    account_limiter.consume(key)
+    return key
+
 
 app = FastAPI(title="Aetherion License Service", version=APP_VERSION, docs_url=None, redoc_url=None)
 
@@ -322,6 +384,7 @@ def config() -> dict[str, Any]:
 
 @app.post("/v1/auth/register")
 def register(payload: RegisterRequest, request: Request) -> dict[str, Any]:
+    client_limiter.consume(client_address(request))
     username = payload.username.strip()
     username_norm = username.casefold()
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,31}", username) is None:
@@ -365,19 +428,27 @@ def register(payload: RegisterRequest, request: Request) -> dict[str, Any]:
 @app.post("/v1/auth/login")
 def login(payload: LoginRequest, request: Request) -> dict[str, Any]:
     username_norm = payload.username.strip().casefold()
+    attempt_key = limit_credentials(request, username_norm)
+    with db() as connection:
+        candidate = connection.execute(
+            "SELECT password_hash FROM users WHERE username_norm=?", (username_norm,)
+        ).fetchone()
+    # Hash without holding the write lock, so guesses cannot queue every other writer.
+    verified_hash = candidate["password_hash"] if candidate else dummy_password_hash
+    try:
+        password_hasher.verify(verified_hash, payload.password)
+        password_matches = candidate is not None
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        password_matches = False
+    if not password_matches:
+        raise HTTPException(status_code=401, detail="Username or password is incorrect")
+    account_limiter.clear(attempt_key)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         user = connection.execute("SELECT * FROM users WHERE username_norm=?", (username_norm,)).fetchone()
-        if user is None:
-            try:
-                password_hasher.verify(dummy_password_hash, payload.password)
-            except (VerifyMismatchError, VerificationError, InvalidHashError):
-                pass
+        # The password may have been reset while it was being verified.
+        if user is None or not hmac.compare_digest(user["password_hash"], verified_hash):
             raise HTTPException(status_code=401, detail="Username or password is incorrect")
-        try:
-            password_hasher.verify(user["password_hash"], payload.password)
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
-            raise HTTPException(status_code=401, detail="Username or password is incorrect") from None
         if not user["active"]:
             raise HTTPException(status_code=403, detail="This account is disabled")
         license_row = connection.execute("SELECT * FROM licenses WHERE license_id=?", (user["license_id"],)).fetchone()
@@ -411,29 +482,38 @@ def login(payload: LoginRequest, request: Request) -> dict[str, Any]:
 
 
 @app.post("/v1/auth/change-temporary-password", response_model=BaseResponse)
-def change_temporary_password(payload: TemporaryPasswordChangeRequest) -> dict[str, bool]:
+def change_temporary_password(payload: TemporaryPasswordChangeRequest, request: Request) -> dict[str, bool]:
     if len(payload.new_password.encode("utf-8")) < 12:
         raise HTTPException(status_code=422, detail="Password must contain at least 12 UTF-8 bytes")
     if hmac.compare_digest(payload.temporary_password, payload.new_password):
         raise HTTPException(status_code=422, detail="Choose a password different from the temporary password")
     username_norm = payload.username.strip().casefold()
+    attempt_key = limit_credentials(request, username_norm)
+    with db() as connection:
+        candidate = connection.execute(
+            "SELECT password_hash,password_change_required FROM users WHERE username_norm=?",
+            (username_norm,),
+        ).fetchone()
+    eligible = candidate is not None and bool(candidate["password_change_required"])
+    verified_hash = candidate["password_hash"] if eligible else dummy_password_hash
+    try:
+        password_hasher.verify(verified_hash, payload.temporary_password)
+        password_matches = eligible
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        password_matches = False
+    if not password_matches:
+        raise HTTPException(status_code=401, detail="Temporary password is invalid or no longer active")
+    account_limiter.clear(attempt_key)
+    password_hash = password_hasher.hash(payload.new_password)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         user = connection.execute(
             "SELECT id,password_hash,password_change_required FROM users WHERE username_norm=?",
             (username_norm,),
         ).fetchone()
-        if user is None or not user["password_change_required"]:
-            try:
-                password_hasher.verify(dummy_password_hash, payload.temporary_password)
-            except (VerifyMismatchError, VerificationError, InvalidHashError):
-                pass
+        if (user is None or not user["password_change_required"]
+                or not hmac.compare_digest(user["password_hash"], verified_hash)):
             raise HTTPException(status_code=401, detail="Temporary password is invalid or no longer active")
-        try:
-            password_hasher.verify(user["password_hash"], payload.temporary_password)
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
-            raise HTTPException(status_code=401, detail="Temporary password is invalid or no longer active") from None
-        password_hash = password_hasher.hash(payload.new_password)
         connection.execute(
             "UPDATE users SET password_hash=?,password_change_required=0 WHERE id=?",
             (password_hash, user["id"]),

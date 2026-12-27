@@ -9,4 +9,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py ./app.py
 
 EXPOSE 8000
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers"]
+# Port 8000 is never published: only Caddy reaches it, and Caddy replaces client-sent
+# X-Forwarded-For. Without this, every customer would share Caddy's address in the limits.
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "*"]
