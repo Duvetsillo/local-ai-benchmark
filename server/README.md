@@ -70,3 +70,10 @@ Si se corta internet, la sesión activa puede continuar y volver a abrir Aetheri
 - La posesión del VPS, DNS, `.env` y volúmenes equivale a controlar el servicio. Usa acceso SSH restringido y respaldos protegidos.
 
 La API no incluye restablecimiento de contraseña por email ni cobro automatizado. La renovación se opera manualmente después de confirmar el pago. El administrador puede suspender y reactivar una cuenta.
+
+## Sign-in limits
+
+Sign-in and temporary-password changes allow 5 failed attempts per account and client
+address, and 30 attempts per client address (registrations included), every 15 minutes.
+Further attempts receive `429` with `Retry-After`. Counters live in memory, so keep a
+single worker; restarting the service resets them.

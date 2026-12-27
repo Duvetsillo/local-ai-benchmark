@@ -85,11 +85,11 @@ def test_temporary_password_change_rejects_wrong_password_and_allows_new_device(
         new_password="replacement-password-123",
     )
     with pytest.raises(HTTPException) as caught:
-        license_service.change_temporary_password(request)
+        license_service.change_temporary_password(request, None)
     assert caught.value.status_code == 401
 
     request.temporary_password = response["temporary_password"]
-    license_service.change_temporary_password(request)
+    license_service.change_temporary_password(request, None)
     result = license_service.login(
         license_service.LoginRequest(
             username="test-user",
@@ -119,7 +119,7 @@ def test_temporary_password_must_be_replaced_with_a_different_value(seeded_user)
         new_password=response["temporary_password"],
     )
     with pytest.raises(HTTPException) as caught:
-        license_service.change_temporary_password(request)
+        license_service.change_temporary_password(request, None)
     assert caught.value.status_code == 422
 
 
